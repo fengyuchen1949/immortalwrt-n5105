@@ -141,7 +141,7 @@ jobs:
         with:
           path: |
             openwrt/dl
-            ~/.ccache
+            openwrt/.ccache
           key: immortalwrt-${{ steps.meta.outputs.upstream_tag }}-x86_64-${{ hashFiles('configs/n5105.config') }}
           restore-keys: |
             immortalwrt-${{ steps.meta.outputs.upstream_tag }}-x86_64-
@@ -183,8 +183,6 @@ jobs:
       - name: Compile ImmortalWrt base + ImageBuilder
         if: steps.meta.outputs.fast_refresh == 'false'
         working-directory: openwrt
-        env:
-          CCACHE_DIR: /home/runner/.ccache
         run: |
           make -j"$(nproc)" || make -j1 V=s
 
@@ -194,7 +192,7 @@ jobs:
         with:
           path: |
             openwrt/dl
-            ~/.ccache
+            openwrt/.ccache
           key: ${{ steps.cache-build.outputs.cache-primary-key }}
 
       - name: Stage ImageBuilder & base manifest (full build)
