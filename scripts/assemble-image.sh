@@ -27,7 +27,18 @@ IB_DIR="$(find "$WORK_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 
 echo "==> Copying verified kenzok8 .apk packages into ImageBuilder packages/..."
 mkdir -p "$IB_DIR/packages"
+if [ -n "${EXTRA_STAGE1_APKS_DIR:-}" ] && [ -d "${EXTRA_STAGE1_APKS_DIR}" ]; then
+  find "$EXTRA_STAGE1_APKS_DIR" -type f -name '*.apk' -exec cp -f {} "$IB_DIR/packages/" \;
+fi
 cp -f "$APKS_DIR"/*.apk "$IB_DIR/packages/"
+rm -f "$IB_DIR/packages/packages.adb"
+
+# Force offline package resolution against the standalone local packages/ directory so
+# brand-new upstream tags (not yet synced to downloads.immortalwrt.org CDN) never fail
+# with wget 404 during ImageBuilder assembly. (Target router /etc/apk/repositories.d/
+# comes from base-files.apk and remains untouched.)
+: > "$IB_DIR/repositories"
+: > "$IB_DIR/repositories.conf" 2>/dev/null || true
 
 # Disable signature check ONLY in the ImageBuilder's local build config so apk
 # passes --allow-untrusted when indexing/installing third-party kenzok8 .apk files

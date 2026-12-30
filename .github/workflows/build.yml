@@ -134,9 +134,10 @@ jobs:
           path: openwrt
           fetch-depth: 1
 
-      - name: Cache dl & ccache
+      - name: Restore dl & ccache
+        id: cache-build
         if: steps.meta.outputs.fast_refresh == 'false'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             openwrt/dl
@@ -182,13 +183,25 @@ jobs:
       - name: Compile ImmortalWrt base + ImageBuilder
         if: steps.meta.outputs.fast_refresh == 'false'
         working-directory: openwrt
+        env:
+          CCACHE_DIR: /home/runner/.ccache
         run: |
           make -j"$(nproc)" || make -j1 V=s
+
+      - name: Save dl & ccache
+        if: always() && steps.meta.outputs.fast_refresh == 'false' && steps.cache-build.outputs.cache-matched-key != steps.cache-build.outputs.cache-primary-key
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/dl
+            ~/.ccache
+          key: ${{ steps.cache-build.outputs.cache-primary-key }}
 
       - name: Stage ImageBuilder & base manifest (full build)
         if: steps.meta.outputs.fast_refresh == 'false'
         run: |
-          mkdir -p build/ib dist
+          mkdir -p build/ib build/stage1-apks dist
+          find openwrt/bin -type f -name '*.apk' -exec cp -f {} build/stage1-apks/ \;
           IB_FILE="$(find openwrt/bin/targets/x86/64 -maxdepth 1 -type f -name 'immortalwrt-imagebuilder-*.tar.zst' | head -n 1)"
           if [ -z "$IB_FILE" ]; then
             IB_FILE="$(find openwrt/bin/targets/x86/64 -maxdepth 1 -type f -name 'immortalwrt-imagebuilder-*.tar.xz' | head -n 1)"
@@ -248,6 +261,8 @@ jobs:
             --lock-out build/kenzok8-lock.json
 
       - name: Assemble final UEFI image with kenzok8 APKs
+        env:
+          EXTRA_STAGE1_APKS_DIR: build/stage1-apks
         run: |
           chmod +x scripts/assemble-image.sh
           ./scripts/assemble-image.sh \
