@@ -22,7 +22,7 @@ jobs:
           python3 - <<'PY'
           import json, os, re, urllib.request
 
-          def fetch_json(url, auth=False):
+          def fetch_json(url, auth=True):
               h = {"User-Agent": "immortalwrt-n5105-checker/1.0", "Accept": "application/vnd.github+json"}
               if auth and os.environ.get("GITHUB_TOKEN"):
                   h["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
