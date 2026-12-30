@@ -1,0 +1,322 @@
+#!/bin/sh
+# Safe OTA updater for self-built ImmortalWrt x86/64 (UEFI) GitHub Releases.
+# Commands:
+#   mywrt-ota status [--json]
+#   mywrt-ota check  [--json]
+#   mywrt-ota prepare [--json]
+#   mywrt-ota apply
+#   mywrt-ota upgrade [--dry-run] [--yes]
+
+set -eu
+
+RELEASE_FILE="/etc/mywrt-release"
+WORK_DIR="/tmp/mywrt-ota"
+MANIFEST_FILE="$WORK_DIR/version.json"
+SUMS_FILE="$WORK_DIR/sha256sums"
+READY_FILE="$WORK_DIR/ready.img"
+
+load_release() {
+	MYWRT_VERSION="unknown"
+	UPSTREAM_TAG="unknown"
+	UPSTREAM_COMMIT="unknown"
+	BUILD_DATE="unknown"
+	OTA_REPO=""
+	KERNEL_PARTSIZE_MB=""
+	ROOTFS_PARTSIZE_MB=""
+	IMAGE_NAME="immortalwrt-x86-64-generic-squashfs-combined-efi.img.gz"
+	if [ -f "$RELEASE_FILE" ]; then
+		# shellcheck disable=SC1090
+		. "$RELEASE_FILE"
+	fi
+}
+
+load_cfg() {
+	CFG_REPO="$(uci -q get mywrt_ota.main.repo || true)"
+	CFG_PROXY="$(uci -q get mywrt_ota.main.proxy_prefix || true)"
+	CFG_TOKEN="$(uci -q get mywrt_ota.main.github_token || true)"
+	CFG_BACKUP_DIR="$(uci -q get mywrt_ota.main.backup_dir || true)"
+	CFG_STRICT="$(uci -q get mywrt_ota.main.strict_partsize || true)"
+
+	REPO="${CFG_REPO:-$OTA_REPO}"
+	BACKUP_DIR="${CFG_BACKUP_DIR:-/mnt/data/backups}"
+	STRICT_PARTSIZE="${CFG_STRICT:-1}"
+}
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/	/\\t/g' | tr -d '\r\n'
+}
+
+die() {
+	msg="$1"
+	if [ "${JSON_OUT:-0}" -eq 1 ]; then
+		printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$msg")"
+	else
+		printf 'ERROR: %s\n' "$msg" >&2
+	fi
+	exit 1
+}
+
+apply_proxy() {
+	url="$1"
+	if [ -n "$CFG_PROXY" ] && [ -z "$CFG_TOKEN" ]; then
+		case "$CFG_PROXY" in
+			*/) printf '%s%s\n' "$CFG_PROXY" "$url" ;;
+			*)  printf '%s/%s\n' "$CFG_PROXY" "$url" ;;
+		esac
+	else
+		printf '%s\n' "$url"
+	fi
+}
+
+curl_fetch() {
+	url="$1"
+	out="$2"
+	if [ -n "$CFG_TOKEN" ]; then
+		curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 \
+			-H "Authorization: Bearer $CFG_TOKEN" \
+			-H "User-Agent: mywrt-ota/1.0" \
+			-o "$out" "$url"
+	else
+		curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 \
+			-H "User-Agent: mywrt-ota/1.0" \
+			-o "$out" "$(apply_proxy "$url")"
+	fi
+}
+
+fetch_manifest() {
+	mkdir -p "$WORK_DIR"
+	[ -n "$REPO" ] && [ "$REPO" != "OWNER/immortalwrt-n5105" ] || \
+		die "OTA repository not configured. Set mywrt_ota.main.repo in /etc/config/mywrt_ota."
+
+	if [ -n "$CFG_TOKEN" ]; then
+		# Private repo: resolve asset URL via GitHub API
+		rel_json="$WORK_DIR/release-api.json"
+		curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
+			-H "Authorization: Bearer $CFG_TOKEN" \
+			-H "Accept: application/vnd.github+json" \
+			-H "User-Agent: mywrt-ota/1.0" \
+			-o "$rel_json" \
+			"https://api.github.com/repos/$REPO/releases/latest" || die "Failed to fetch latest release metadata via GitHub API."
+
+		asset_url="$(jsonfilter -i "$rel_json" -e '@.assets[@.name="version.json"].url' 2>/dev/null | head -n 1 || true)"
+		[ -n "$asset_url" ] || die "version.json asset not found in latest release of $REPO."
+		curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
+			-H "Authorization: Bearer $CFG_TOKEN" \
+			-H "Accept: application/octet-stream" \
+			-H "User-Agent: mywrt-ota/1.0" \
+			-o "$MANIFEST_FILE" "$asset_url" || die "Failed to download version.json."
+	else
+		manifest_url="https://github.com/$REPO/releases/latest/download/version.json"
+		curl_fetch "$manifest_url" "$MANIFEST_FILE" || die "Failed to download $manifest_url"
+	fi
+}
+
+parse_manifest() {
+	REMOTE_VERSION="$(jsonfilter -i "$MANIFEST_FILE" -e '@.version' 2>/dev/null || true)"
+	REMOTE_TAG="$(jsonfilter -i "$MANIFEST_FILE" -e '@.upstream_tag' 2>/dev/null || true)"
+	REMOTE_COMMIT="$(jsonfilter -i "$MANIFEST_FILE" -e '@.upstream_commit' 2>/dev/null || true)"
+	REMOTE_DATE="$(jsonfilter -i "$MANIFEST_FILE" -e '@.build_date' 2>/dev/null || true)"
+	REMOTE_IMAGE="$(jsonfilter -i "$MANIFEST_FILE" -e '@.image_name' 2>/dev/null || true)"
+	REMOTE_IMAGE_URL="$(jsonfilter -i "$MANIFEST_FILE" -e '@.image_url' 2>/dev/null || true)"
+	REMOTE_SUMS_URL="$(jsonfilter -i "$MANIFEST_FILE" -e '@.sha256sums_url' 2>/dev/null || true)"
+	REMOTE_SHA256="$(jsonfilter -i "$MANIFEST_FILE" -e '@.image_sha256' 2>/dev/null || true)"
+	REMOTE_KPART="$(jsonfilter -i "$MANIFEST_FILE" -e '@.kernel_partsize_mb' 2>/dev/null || true)"
+	REMOTE_RPART="$(jsonfilter -i "$MANIFEST_FILE" -e '@.rootfs_partsize_mb' 2>/dev/null || true)"
+
+	[ -n "$REMOTE_VERSION" ] || die "Invalid version.json: missing version"
+	[ -n "$REMOTE_IMAGE" ] || die "Invalid version.json: missing image_name"
+	[ -n "$REMOTE_SHA256" ] || die "Invalid version.json: missing image_sha256"
+
+	HAS_UPDATE="false"
+	[ "$REMOTE_VERSION" != "$MYWRT_VERSION" ] && HAS_UPDATE="true"
+
+	PART_SAFE="true"
+	PART_MSG="Partition layout matches (${KERNEL_PARTSIZE_MB}M / ${ROOTFS_PARTSIZE_MB}M)."
+	if [ -n "$KERNEL_PARTSIZE_MB" ] && [ -n "$ROOTFS_PARTSIZE_MB" ]; then
+		if [ "$REMOTE_KPART" != "$KERNEL_PARTSIZE_MB" ] || [ "$REMOTE_RPART" != "$ROOTFS_PARTSIZE_MB" ]; then
+			PART_SAFE="false"
+			PART_MSG="Partition size mismatch: local=${KERNEL_PARTSIZE_MB}M/${ROOTFS_PARTSIZE_MB}M, remote=${REMOTE_KPART}M/${REMOTE_RPART}M"
+		fi
+	else
+		PART_MSG="Local partition metadata missing; verify disk layout manually."
+	fi
+}
+
+download_private_asset() {
+	asset_name="$1"
+	out="$2"
+	rel_json="$WORK_DIR/release-api.json"
+	asset_url="$(jsonfilter -i "$rel_json" -e "@.assets[@.name=\"$asset_name\"].url" 2>/dev/null | head -n 1 || true)"
+	[ -n "$asset_url" ] || die "Asset $asset_name not found in latest release."
+	curl -fsSL --retry 3 --connect-timeout 15 --max-time 900 \
+		-H "Authorization: Bearer $CFG_TOKEN" \
+		-H "Accept: application/octet-stream" \
+		-H "User-Agent: mywrt-ota/1.0" \
+		-o "$out" "$asset_url" || die "Failed to download asset $asset_name."
+}
+
+backup_configs() {
+	ts="$(date +%Y%m%d-%H%M%S)"
+	if mkdir -p "$BACKUP_DIR" 2>/dev/null; then
+		bfile="$BACKUP_DIR/pre-ota-${MYWRT_VERSION}-to-${REMOTE_VERSION}-${ts}.tar.gz"
+	else
+		bfile="$WORK_DIR/pre-ota-${ts}.tar.gz"
+	fi
+	sysupgrade -b "$bfile" >/dev/null 2>&1 || tar czf "$bfile" /etc/config /etc/crontabs /etc/sysupgrade.conf 2>/dev/null || true
+	BACKUP_PATH="$bfile"
+}
+
+do_prepare() {
+	fetch_manifest
+	parse_manifest
+
+	if [ "$STRICT_PARTSIZE" = "1" ] && [ "$PART_SAFE" != "true" ]; then
+		die "Refusing OTA: $PART_MSG"
+	fi
+
+	img_path="$WORK_DIR/$REMOTE_IMAGE"
+	rm -f "$READY_FILE"
+
+	if [ -n "$CFG_TOKEN" ]; then
+		download_private_asset "$REMOTE_IMAGE" "$img_path"
+		download_private_asset "sha256sums" "$SUMS_FILE"
+	else
+		curl_fetch "$REMOTE_IMAGE_URL" "$img_path" || die "Failed to download image: $REMOTE_IMAGE_URL"
+		if [ -n "$REMOTE_SUMS_URL" ]; then
+			curl_fetch "$REMOTE_SUMS_URL" "$SUMS_FILE" || die "Failed to download sha256sums."
+		fi
+	fi
+
+	actual_sha="$(sha256sum "$img_path" | awk '{print $1}')"
+	[ "$actual_sha" = "$REMOTE_SHA256" ] || die "SHA256 mismatch vs version.json (expected $REMOTE_SHA256, got $actual_sha)"
+
+	if [ -f "$SUMS_FILE" ]; then
+		expected_from_sums="$(awk -v f="$REMOTE_IMAGE" '$2 == f || $2 == "*"f || $2 == "./"f {print $1; exit}' "$SUMS_FILE")"
+		if [ -n "$expected_from_sums" ] && [ "$actual_sha" != "$expected_from_sums" ]; then
+			die "SHA256 mismatch vs sha256sums (expected $expected_from_sums, got $actual_sha)"
+		fi
+	fi
+
+	gzip -t "$img_path" || die "Image gzip integrity check failed."
+
+	backup_configs
+	ln -sf "$img_path" "$READY_FILE"
+}
+
+CMD="${1:-status}"
+shift || true
+
+JSON_OUT=0
+DRY_RUN=0
+ASSUME_YES=0
+for arg in "$@"; do
+	case "$arg" in
+		--json) JSON_OUT=1 ;;
+		--dry-run) DRY_RUN=1 ;;
+		--yes|-y) ASSUME_YES=1 ;;
+	esac
+done
+
+load_release
+load_cfg
+
+case "$CMD" in
+	status)
+		if [ "$JSON_OUT" -eq 1 ]; then
+			printf '{"ok":true,"version":"%s","upstream_tag":"%s","upstream_commit":"%s","build_date":"%s","repo":"%s","kernel_partsize_mb":"%s","rootfs_partsize_mb":"%s","backup_dir":"%s"}\n' \
+				"$(json_escape "$MYWRT_VERSION")" \
+				"$(json_escape "$UPSTREAM_TAG")" \
+				"$(json_escape "$UPSTREAM_COMMIT")" \
+				"$(json_escape "$BUILD_DATE")" \
+				"$(json_escape "$REPO")" \
+				"$(json_escape "$KERNEL_PARTSIZE_MB")" \
+				"$(json_escape "$ROOTFS_PARTSIZE_MB")" \
+				"$(json_escape "$BACKUP_DIR")"
+		else
+			printf 'Version:        %s\n' "$MYWRT_VERSION"
+			printf 'Upstream Tag:   %s (%s)\n' "$UPSTREAM_TAG" "$UPSTREAM_COMMIT"
+			printf 'Build Date:     %s\n' "$BUILD_DATE"
+			printf 'OTA Repo:       %s\n' "$REPO"
+			printf 'Part Sizes:     boot=%sMB rootfs=%sMB\n' "$KERNEL_PARTSIZE_MB" "$ROOTFS_PARTSIZE_MB"
+			printf 'Backup Dir:     %s\n' "$BACKUP_DIR"
+		fi
+		;;
+
+	check)
+		fetch_manifest
+		parse_manifest
+		if [ "$JSON_OUT" -eq 1 ]; then
+			printf '{"ok":true,"has_update":%s,"current_version":"%s","remote_version":"%s","upstream_tag":"%s","upstream_commit":"%s","build_date":"%s","image_name":"%s","image_sha256":"%s","partition_safe":%s,"partition_message":"%s","kernel_partsize_mb":"%s","rootfs_partsize_mb":"%s"}\n' \
+				"$HAS_UPDATE" \
+				"$(json_escape "$MYWRT_VERSION")" \
+				"$(json_escape "$REMOTE_VERSION")" \
+				"$(json_escape "$REMOTE_TAG")" \
+				"$(json_escape "$REMOTE_COMMIT")" \
+				"$(json_escape "$REMOTE_DATE")" \
+				"$(json_escape "$REMOTE_IMAGE")" \
+				"$(json_escape "$REMOTE_SHA256")" \
+				"$PART_SAFE" \
+				"$(json_escape "$PART_MSG")" \
+				"$(json_escape "$REMOTE_KPART")" \
+				"$(json_escape "$REMOTE_RPART")"
+		else
+			printf 'Current:        %s (%s)\n' "$MYWRT_VERSION" "$UPSTREAM_TAG"
+			printf 'Latest:         %s (%s, %s)\n' "$REMOTE_VERSION" "$REMOTE_TAG" "$REMOTE_DATE"
+			printf 'Update Needed:  %s\n' "$HAS_UPDATE"
+			printf 'Partition Check:%s - %s\n' "$PART_SAFE" "$PART_MSG"
+			printf 'Image:          %s\n' "$REMOTE_IMAGE"
+		fi
+		;;
+
+	prepare)
+		do_prepare
+		if [ "$JSON_OUT" -eq 1 ]; then
+			printf '{"ok":true,"ready":true,"remote_version":"%s","image":"%s","backup":"%s","sha256":"%s"}\n' \
+				"$(json_escape "$REMOTE_VERSION")" \
+				"$(json_escape "$REMOTE_IMAGE")" \
+				"$(json_escape "$BACKUP_PATH")" \
+				"$(json_escape "$REMOTE_SHA256")"
+		else
+			printf 'Verified image ready: %s\n' "$REMOTE_IMAGE"
+			printf 'Config backup saved:  %s\n' "$BACKUP_PATH"
+		fi
+		;;
+
+	apply)
+		[ -L "$READY_FILE" ] || [ -f "$READY_FILE" ] || die "No verified image prepared. Run 'mywrt-ota prepare' first."
+		img_real="$(readlink -f "$READY_FILE")"
+		[ -f "$img_real" ] || die "Prepared image missing: $img_real"
+		# Deliberately do NOT pass -p so OpenWrt x86 preserves extra partitions (p3+).
+		( sleep 2; exec sysupgrade -v "$img_real" ) >/tmp/mywrt-ota-apply.log 2>&1 &
+		if [ "$JSON_OUT" -eq 1 ]; then
+			printf '{"ok":true,"scheduled":true,"image":"%s"}\n' "$(json_escape "$img_real")"
+		else
+			printf 'Sysupgrade scheduled in 2 seconds using %s\n' "$img_real"
+		fi
+		;;
+
+	upgrade)
+		do_prepare
+		printf 'Verified image: %s\n' "$REMOTE_IMAGE"
+		printf 'SHA256:         %s\n' "$REMOTE_SHA256"
+		printf 'Config backup:  %s\n' "$BACKUP_PATH"
+		if [ "$DRY_RUN" -eq 1 ]; then
+			printf 'Dry run complete. No flash performed.\n'
+			exit 0
+		fi
+		if [ "$ASSUME_YES" -ne 1 ]; then
+			printf 'Proceed with sysupgrade (preserving config & p3 data partition)? [y/N] '
+			read -r ans
+			case "$ans" in
+				y|Y|yes|YES) ;;
+				*) printf 'Aborted.\n'; exit 0 ;;
+			esac
+		fi
+		# Deliberately do NOT pass -p so OpenWrt x86 preserves extra partitions (p3+).
+		exec sysupgrade -v "$(readlink -f "$READY_FILE")"
+		;;
+
+	*)
+		die "Usage: mywrt-ota {status|check|prepare|apply|upgrade} [--json] [--dry-run] [--yes]"
+		;;
+esac

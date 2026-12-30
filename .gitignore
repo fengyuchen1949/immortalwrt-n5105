@@ -1,0 +1,13 @@
+# Build outputs & caches
+openwrt/
+build/
+dist/
+*.img
+*.img.gz
+*.apk
+*.tar.zst
+*.tar.gz
+*.manifest
+__pycache__/
+*.pyc
+.DS_Store

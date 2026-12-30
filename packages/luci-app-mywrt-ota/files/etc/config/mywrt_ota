@@ -1,0 +1,12 @@
+
+config main 'main'
+	# Leave empty to use OTA_REPO embedded in /etc/mywrt-release
+	option repo ''
+	# Optional download mirror prefix for China mainland, e.g. 'https://mirror.example.com/'
+	option proxy_prefix ''
+	# Optional read-only GitHub PAT ONLY if your repository is Private (never commit to git)
+	option github_token ''
+	# Directory to store pre-upgrade config backups
+	option backup_dir '/mnt/data/backups'
+	# Require partition size fingerprint in version.json to match /etc/mywrt-release
+	option strict_partsize '1'

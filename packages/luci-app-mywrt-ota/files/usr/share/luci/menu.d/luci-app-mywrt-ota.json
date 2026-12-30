@@ -1,0 +1,13 @@
+{
+	"admin/system/mywrt-ota": {
+		"title": "在线更新",
+		"order": 90,
+		"action": {
+			"type": "view",
+			"path": "mywrt-ota/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-mywrt-ota" ]
+		}
+	}
+}

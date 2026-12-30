@@ -1,0 +1,105 @@
+{
+  "arch": "x86_64",
+  "packages": [
+    {
+      "name": "openwrt-honk",
+      "repo": "kenzok8/openwrt-honk",
+      "release": "latest",
+      "checksum_asset": "SHA256SUMS",
+      "assets": [
+        {
+          "package": "honk",
+          "pattern": "^honk-.*-x86_64\\.apk$"
+        },
+        {
+          "package": "luci-app-honk",
+          "pattern": "^luci-app-honk-.*-x86_64\\.apk$"
+        }
+      ]
+    },
+    {
+      "name": "HonkLoom",
+      "repo": "kenzok8/HonkLoom",
+      "release": "latest",
+      "checksum_asset": "SHA256SUMS",
+      "assets": [
+        {
+          "package": "honkloom",
+          "pattern": "^honkloom_.*_openwrt-25\\.12_x86_64\\.apk$"
+        }
+      ]
+    },
+    {
+      "name": "openwrt-daede",
+      "repo": "kenzok8/openwrt-daede",
+      "release": "latest",
+      "checksum_asset": null,
+      "assets": [
+        {
+          "package": "dae",
+          "pattern": "^dae-.*-x86_64\\.apk$"
+        },
+        {
+          "package": "daed",
+          "pattern": "^daed-.*-x86_64\\.apk$"
+        },
+        {
+          "package": "luci-app-daede",
+          "pattern": "^luci-app-daede-.*-x86_64\\.apk$"
+        }
+      ]
+    },
+    {
+      "name": "openwrt-clashoo",
+      "repo": "kenzok8/openwrt-clashoo",
+      "release": "latest",
+      "checksum_asset": null,
+      "assets": [
+        {
+          "package": "clashoo",
+          "pattern": "^clashoo-.*-x86_64\\.apk$"
+        },
+        {
+          "package": "luci-app-clashoo",
+          "pattern": "^luci-app-clashoo-.*-x86_64\\.apk$"
+        },
+        {
+          "package": "luci-i18n-clashoo-zh-cn",
+          "pattern": "^luci-i18n-clashoo-zh-cn-.*-x86_64\\.apk$"
+        }
+      ]
+    },
+    {
+      "name": "openwrt-tower",
+      "repo": "kenzok8/openwrt-tower",
+      "release": "latest",
+      "checksum_asset": null,
+      "assets": [
+        {
+          "package": "tower",
+          "pattern": "^tower-.*-x86_64\\.apk$"
+        },
+        {
+          "package": "luci-app-tower",
+          "pattern": "^luci-app-tower-.*-x86_64\\.apk$"
+        }
+      ]
+    },
+    {
+      "name": "openwrt-usque",
+      "repo": "kenzok8/openwrt-usque",
+      "release": "latest",
+      "checksum_asset": "SHA256SUMS-25.12",
+      "assets": [
+        {
+          "package": "usque",
+          "pattern": "^usque-.*-x86_64\\.apk$"
+        },
+        {
+          "package": "luci-app-usque",
+          "pattern": "^luci-app-usque-.*-x86_64\\.apk$"
+        }
+      ]
+    }
+  ]
+}

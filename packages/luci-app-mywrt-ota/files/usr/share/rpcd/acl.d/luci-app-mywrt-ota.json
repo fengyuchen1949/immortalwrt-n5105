@@ -1,0 +1,14 @@
+{
+	"luci-app-mywrt-ota": {
+		"description": "Grant access to MyWrt OTA updater and config",
+		"read": {
+			"uci": [ "mywrt_ota" ],
+			"file": {
+				"/usr/bin/mywrt-ota": [ "exec" ]
+			}
+		},
+		"write": {
+			"uci": [ "mywrt_ota" ]
+		}
+	}
+}

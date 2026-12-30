@@ -1,0 +1,24 @@
+#!/bin/sh
+# First-boot initialization only (skipped on OTA upgrades that preserve /etc/mywrt-initialized).
+
+[ -f /etc/mywrt-initialized ] && exit 0
+
+# Disable all preinstalled proxy / tunnel / workbench services by default so they never
+# fight over DNS (53), eBPF hooks, TUN devices, or ports before the user chooses one.
+for svc in honk honkloom dae daed clashoo usque tower; do
+	if [ -x "/etc/init.d/$svc" ]; then
+		"/etc/init.d/$svc" disable >/dev/null 2>&1 || true
+		"/etc/init.d/$svc" stop >/dev/null 2>&1 || true
+	fi
+done
+
+# Ensure basic timezone & hostname on clean install
+uci -q batch <<-'EOF'
+	set system.@system[0].hostname='ImmortalWrt'
+	set system.@system[0].timezone='CST-8'
+	set system.@system[0].zonename='Asia/Shanghai'
+	commit system
+EOF
+
+touch /etc/mywrt-initialized
+exit 0

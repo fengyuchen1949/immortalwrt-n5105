@@ -1,0 +1,72 @@
+name: Check Upstream ImmortalWrt v25.12.x
+
+on:
+  schedule:
+    # Daily at 22:00 UTC (06:00 Asia/Shanghai)
+    - cron: '0 22 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Compare latest v25.12.x tag with latest Release
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          def fetch_json(url, auth=False):
+              h = {"User-Agent": "immortalwrt-n5105-checker/1.0", "Accept": "application/vnd.github+json"}
+              if auth and os.environ.get("GITHUB_TOKEN"):
+                  h["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+              with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=30) as r:
+                  return json.loads(r.read().decode())
+
+          tags = fetch_json("https://api.github.com/repos/immortalwrt/immortalwrt/tags?per_page=100")
+          stable = [t["name"] for t in tags if re.fullmatch(r"v25\.12\.\d+", t["name"])]
+          if not stable:
+              raise SystemExit("No stable v25.12.x tag found")
+          stable.sort(key=lambda s: tuple(int(x) for x in s.lstrip("v").split(".")), reverse=True)
+          latest_upstream = stable[0]
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          current_upstream = ""
+          try:
+              rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", auth=True)
+              vjson = next((a for a in rel.get("assets", []) if a["name"] == "version.json"), None)
+              if vjson:
+                  req = urllib.request.Request(
+                      vjson["url"],
+                      headers={
+                          "User-Agent": "immortalwrt-n5105-checker/1.0",
+                          "Accept": "application/octet-stream",
+                          "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      current_upstream = json.loads(r.read().decode()).get("upstream_tag", "")
+          except Exception as e:
+              print(f"No previous release found or unreadable ({e}); will trigger build.")
+
+          need = latest_upstream != current_upstream
+          print(f"Latest upstream={latest_upstream}, current release upstream={current_upstream or 'none'}, trigger={need}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"upstream_tag={latest_upstream}\n")
+              out.write(f"trigger={'true' if need else 'false'}\n")
+          PY
+
+      - name: Trigger build workflow if upstream updated
+        if: steps.check.outputs.trigger == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run build.yml \
+            -f upstream_tag="${{ steps.check.outputs.upstream_tag }}" \
+            -f fast_refresh="false"
