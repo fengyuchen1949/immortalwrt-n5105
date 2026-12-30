@@ -178,7 +178,9 @@ jobs:
         working-directory: openwrt
         run: |
           make download -j8
-          find dl -size -1024c -exec ls -l {} \; -delete || true
+          # Never recurse into dl/go-mod-cache/ (contains thousands of small .go source files).
+          # Only report suspiciously small top-level downloads without deleting anything.
+          find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \; || true
 
       - name: Compile ImmortalWrt base + ImageBuilder
         if: steps.meta.outputs.fast_refresh == 'false'
@@ -283,6 +285,16 @@ jobs:
             build/files-stage \
             dist
           cp -f build/ib/base.manifest dist/base.manifest
+
+      - name: Verify final UEFI image (structure, APK DB & QEMU boot)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends parted squashfs-tools mtools qemu-system-x86 ovmf
+          chmod +x scripts/verify-image.sh
+          ./scripts/verify-image.sh \
+            "dist/$IMAGE_NAME" \
+            "${{ steps.meta.outputs.version }}" \
+            build/kenzok8-lock.json
 
       - name: Generate version.json, sha256sums & release notes
         run: |
