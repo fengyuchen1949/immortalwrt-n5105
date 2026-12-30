@@ -4,12 +4,20 @@ set -euo pipefail
 # Inject prebuilt kenzok8 .apk packages into an ImmortalWrt 25.12 ImageBuilder
 # and produce the final UEFI squashfs combined image.
 
-IB_ARCHIVE="${1:?Usage: assemble-image.sh <ib_archive> <manifest> <apks_dir> <lock_json> <files_dir> <out_dir>}"
-BASE_MANIFEST="${2:?}"
-APKS_DIR="${3:?}"
-LOCK_JSON="${4:?}"
-FILES_DIR="${5:?}"
-OUT_DIR="${6:?}"
+mkdir -p "$6"
+IB_ARCHIVE="$(realpath "$1")"
+BASE_MANIFEST="$(realpath "$2")"
+APKS_DIR="$(realpath "$3")"
+LOCK_JSON="$(realpath "$4")"
+FILES_DIR="$(realpath "$5")"
+OUT_DIR="$(realpath "$6")"
+
+[ -f "$IB_ARCHIVE" ] || { echo "ERROR: ImageBuilder archive missing: $IB_ARCHIVE" >&2; exit 1; }
+[ -f "$BASE_MANIFEST" ] || { echo "ERROR: base.manifest missing: $BASE_MANIFEST" >&2; exit 1; }
+[ -d "$FILES_DIR" ] && [ -f "$FILES_DIR/etc/mywrt-release" ] || {
+  echo "ERROR: files overlay missing $FILES_DIR/etc/mywrt-release" >&2
+  exit 1
+}
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -52,12 +60,19 @@ sed -i 's/^CONFIG_TARGET_KERNEL_PARTSIZE=.*/CONFIG_TARGET_KERNEL_PARTSIZE=128/' 
 sed -i 's/^CONFIG_TARGET_ROOTFS_PARTSIZE=.*/CONFIG_TARGET_ROOTFS_PARTSIZE=1024/' "$IB_DIR/.config"
 sed -i 's/^# CONFIG_GRUB_EFI_IMAGES is not set$/CONFIG_GRUB_EFI_IMAGES=y/' "$IB_DIR/.config"
 
+echo "==> Querying ImageBuilder default/profile packages via make info..."
+IB_INFO="$(cd "$IB_DIR" && make info)"
+
 echo "==> Building package list from Stage 1 manifest + kenzok8 lock..."
-PACKAGES="$(python3 - "$BASE_MANIFEST" "$LOCK_JSON" <<'PY'
-import json, sys
+PACKAGES="$(IB_INFO="$IB_INFO" python3 - "$BASE_MANIFEST" "$LOCK_JSON" <<'PY'
+import json, os, re, sys
+
 manifest_path, lock_path = sys.argv[1], sys.argv[2]
+ib_info = os.environ.get("IB_INFO", "")
+
 pkgs = []
 seen = set()
+manifest_names = set()
 skip = {"kernel", "dnsmasq", "wpad-basic-mbedtls"}
 
 with open(manifest_path, "r", encoding="utf-8") as f:
@@ -66,7 +81,10 @@ with open(manifest_path, "r", encoding="utf-8") as f:
         if not line:
             continue
         name = line.split(" - ", 1)[0].split()[0].strip()
-        if not name or name in skip or name in seen:
+        if not name:
+            continue
+        manifest_names.add(name)
+        if name in skip or name in seen:
             continue
         pkgs.append(name)
         seen.add(name)
@@ -78,8 +96,46 @@ for item in lock["items"]:
         pkgs.append(name)
         seen.add(name)
 
-# Explicitly remove conflicting defaults
-pkgs.extend(["-dnsmasq", "-wpad-basic-mbedtls"])
+# Parse Default Packages + generic profile Packages from `make info` and explicitly
+# exclude (`-<pkg>`) any default package that Stage 1 deselected in n5105.config.
+# Virtual/ABI-aliased base names provided by installed packages are kept untouched.
+virtual_keep = {
+    "kernel",
+    "libc",
+    "libgcc",
+    "libustream-openssl",
+    "libustream-mbedtls",
+    "nftables",
+}
+ib_defaults = set()
+m_def = re.search(r"^Default Packages:\s*(.+)$", ib_info, re.MULTILINE)
+if m_def:
+    ib_defaults.update(m_def.group(1).split())
+
+m_prof = re.search(r"^generic:\n(?:[ \t]+.+\n)*?[ \t]+Packages:\s*(.+)$", ib_info, re.MULTILINE)
+if m_prof:
+    ib_defaults.update(m_prof.group(1).split())
+
+negated = {
+    "dnsmasq",
+    "wpad-basic-mbedtls",
+    "kmod-r8169",
+    "kmod-e1000",
+    "kmod-e1000e",
+    "kmod-bnx2",
+    "kmod-tg3",
+    "kmod-i40e",
+}
+for dp in sorted(ib_defaults):
+    if dp.startswith("-"):
+        continue
+    if dp not in manifest_names and dp not in virtual_keep and dp not in seen:
+        negated.add(dp)
+
+for neg in sorted(negated):
+    if neg not in seen:
+        pkgs.append(f"-{neg}")
+
 print(" ".join(pkgs))
 PY
 )"
@@ -89,9 +145,17 @@ echo "==> Running ImageBuilder make image..."
   cd "$IB_DIR"
   make image \
     PROFILE="generic" \
+    ROOTFS_PARTSIZE="1024" \
     PACKAGES="$PACKAGES" \
     FILES="$FILES_DIR"
 )
+
+# Verify USER_FILES actually landed in the target rootfs
+ROOTFS_STAGE="$(find "$IB_DIR/build_dir" -maxdepth 3 -type d -name 'root-x86' | head -n 1 || true)"
+if [ -n "$ROOTFS_STAGE" ] && [ ! -f "$ROOTFS_STAGE/etc/mywrt-release" ]; then
+  echo "ERROR: /etc/mywrt-release missing from assembled rootfs ($ROOTFS_STAGE)!" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 IMG="$(find "$IB_DIR/bin/targets/x86/64" -maxdepth 1 -type f -name '*squashfs-combined-efi.img.gz' | head -n 1)"
@@ -99,6 +163,7 @@ IMG="$(find "$IB_DIR/bin/targets/x86/64" -maxdepth 1 -type f -name '*squashfs-co
 
 TARGET_NAME="immortalwrt-x86-64-generic-squashfs-combined-efi.img.gz"
 cp -f "$IMG" "$OUT_DIR/$TARGET_NAME"
+gzip -t "$OUT_DIR/$TARGET_NAME"
 
 MAN="$(find "$IB_DIR/bin/targets/x86/64" -maxdepth 1 -type f -name '*.manifest' | head -n 1)"
 [ -n "$MAN" ] && cp -f "$MAN" "$OUT_DIR/final-packages.manifest" || true

@@ -215,6 +215,17 @@ jobs:
           [ -n "$MAN_FILE" ] || { echo "ERROR: Stage 1 manifest missing" >&2; exit 1; }
           cp -f "$MAN_FILE" build/ib/base.manifest
 
+      - name: Backup Stage 1 ImageBuilder artifact
+        if: steps.meta.outputs.fast_refresh == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-imagebuilder-${{ steps.meta.outputs.upstream_tag }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/immortalwrt-imagebuilder-x86-64.tar.zst
+            build/ib/base.manifest
+
       - name: Prepare ImageBuilder & files overlay (fast_refresh)
         if: steps.meta.outputs.fast_refresh == 'true'
         env:
@@ -227,7 +238,8 @@ jobs:
           BUILD_DATE: ${{ steps.meta.outputs.build_date }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends zstd file python3 xz-utils
+          sudo apt-get install -y --no-install-recommends \
+            zstd file python3 xz-utils make gawk unzip bzip2 patch wget rsync perl
           mkdir -p build/ib build/files-stage dist
           gh release download "$BASE_TAG" \
             -p 'immortalwrt-imagebuilder-x86-64.tar.zst' \
