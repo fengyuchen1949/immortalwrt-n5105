@@ -18,6 +18,11 @@ on:
         required: false
         type: string
         default: ''
+      stage1_artifact:
+        description: 'Optional Stage 1 ImageBuilder artifact name to reuse (~2 min assembly)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -52,6 +57,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.upstream_tag }}
           INPUT_FAST: ${{ inputs.fast_refresh }}
+          INPUT_ARTIFACT: ${{ inputs.stage1_artifact }}
           INPUT_SUFFIX: ${{ inputs.release_suffix }}
         run: |
           python3 - <<'PY'
@@ -67,10 +73,12 @@ jobs:
 
           repo = os.environ["GITHUB_REPOSITORY"]
           fast = os.environ.get("INPUT_FAST", "false").lower() == "true"
+          artifact = os.environ.get("INPUT_ARTIFACT", "").strip()
           tag = os.environ.get("INPUT_TAG", "").strip()
           suffix = os.environ.get("INPUT_SUFFIX", "").strip()
           build_date = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           date_tag = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+          skip_compile = fast or bool(artifact)
 
           if fast:
               rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest", auth=True)
@@ -93,12 +101,15 @@ jobs:
               version = f"{tag}-{suffix}" if suffix else f"{tag}-p{date_tag}"
           else:
               if not tag:
-                  tags = fetch_json("https://api.github.com/repos/immortalwrt/immortalwrt/tags?per_page=100")
-                  stable = [t["name"] for t in tags if re.fullmatch(r"v25\.12\.\d+", t["name"])]
-                  if not stable:
-                      raise SystemExit("No stable v25.12.x tag found in immortalwrt/immortalwrt")
-                  stable.sort(key=lambda s: tuple(int(x) for x in s.lstrip("v").split(".")), reverse=True)
-                  tag = stable[0]
+                  if artifact and artifact.startswith("stage1-imagebuilder-"):
+                      tag = artifact.removeprefix("stage1-imagebuilder-")
+                  else:
+                      tags = fetch_json("https://api.github.com/repos/immortalwrt/immortalwrt/tags?per_page=100")
+                      stable = [t["name"] for t in tags if re.fullmatch(r"v25\.12\.\d+", t["name"])]
+                      if not stable:
+                          raise SystemExit("No stable v25.12.x tag found in immortalwrt/immortalwrt")
+                      stable.sort(key=lambda s: tuple(int(x) for x in s.lstrip("v").split(".")), reverse=True)
+                      tag = stable[0]
               commit_info = fetch_json(f"https://api.github.com/repos/immortalwrt/immortalwrt/commits/{tag}")
               commit = commit_info["sha"][:12]
               base_release_tag = ""
@@ -110,12 +121,15 @@ jobs:
               out.write(f"build_date={build_date}\n")
               out.write(f"version={version}\n")
               out.write(f"fast_refresh={'true' if fast else 'false'}\n")
+              out.write(f"use_artifact={'true' if artifact else 'false'}\n")
+              out.write(f"artifact_name={artifact}\n")
+              out.write(f"skip_compile={'true' if skip_compile else 'false'}\n")
               out.write(f"base_release_tag={base_release_tag}\n")
-          print(f"Resolved: version={version} upstream={tag} ({commit}) fast={fast}")
+          print(f"Resolved: version={version} upstream={tag} ({commit}) fast={fast} artifact={artifact}")
           PY
 
       - name: Install build dependencies (full build)
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -126,7 +140,7 @@ jobs:
           mkdir -p "$HOME/.ccache"
 
       - name: Checkout ImmortalWrt source at release tag
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         uses: actions/checkout@v4
         with:
           repository: immortalwrt/immortalwrt
@@ -136,7 +150,7 @@ jobs:
 
       - name: Restore dl & ccache
         id: cache-build
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -148,14 +162,14 @@ jobs:
             immortalwrt-v25.12-x86_64-
 
       - name: Update and install feeds
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         working-directory: openwrt
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
       - name: Apply custom packages and files overlay
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         env:
           MYWRT_VERSION: ${{ steps.meta.outputs.version }}
           UPSTREAM_TAG: ${{ steps.meta.outputs.upstream_tag }}
@@ -167,14 +181,14 @@ jobs:
           ./scripts/custom.sh "$PWD/openwrt" "$PWD"
 
       - name: Expand and verify config
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         run: |
           cp -f configs/n5105.config openwrt/.config
           make -C openwrt defconfig
           ./scripts/verify-config.sh openwrt/.config
 
       - name: Download source tarballs
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         working-directory: openwrt
         run: |
           make download -j8
@@ -183,13 +197,13 @@ jobs:
           find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \; || true
 
       - name: Compile ImmortalWrt base + ImageBuilder
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         working-directory: openwrt
         run: |
           make -j"$(nproc)" || make -j1 V=s
 
       - name: Save dl & ccache
-        if: always() && steps.meta.outputs.fast_refresh == 'false' && steps.cache-build.outputs.cache-matched-key != steps.cache-build.outputs.cache-primary-key
+        if: always() && steps.meta.outputs.skip_compile == 'false' && steps.cache-build.outputs.cache-matched-key != steps.cache-build.outputs.cache-primary-key
         uses: actions/cache/save@v4
         with:
           path: |
@@ -198,7 +212,7 @@ jobs:
           key: ${{ steps.cache-build.outputs.cache-primary-key }}
 
       - name: Stage ImageBuilder & base manifest (full build)
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         run: |
           mkdir -p build/ib build/stage1-apks dist
           find openwrt/bin -type f -name '*.apk' -exec cp -f {} build/stage1-apks/ \;
@@ -218,7 +232,7 @@ jobs:
           cp -f "$MAN_FILE" build/ib/base.manifest
 
       - name: Backup Stage 1 ImageBuilder artifact
-        if: steps.meta.outputs.fast_refresh == 'false'
+        if: steps.meta.outputs.skip_compile == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: stage1-imagebuilder-${{ steps.meta.outputs.upstream_tag }}
@@ -228,8 +242,44 @@ jobs:
             dist/immortalwrt-imagebuilder-x86-64.tar.zst
             build/ib/base.manifest
 
+      - name: Download Stage 1 ImageBuilder artifact
+        if: steps.meta.outputs.use_artifact == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ steps.meta.outputs.artifact_name }}
+          MYWRT_VERSION: ${{ steps.meta.outputs.version }}
+          UPSTREAM_TAG: ${{ steps.meta.outputs.upstream_tag }}
+          UPSTREAM_COMMIT: ${{ steps.meta.outputs.upstream_commit }}
+          OTA_REPO: ${{ github.repository }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            zstd file python3 xz-utils make gawk unzip bzip2 patch wget rsync perl
+          mkdir -p build/ib build/files-stage dist build/stage1-apks
+          # Locate latest run containing this artifact name
+          RUN_ID="$(gh api "repos/${{ github.repository }}/actions/artifacts?name=${ARTIFACT_NAME}&per_page=5" --jq '.artifacts[0].workflow_run.id')"
+          [ -n "$RUN_ID" ] && [ "$RUN_ID" != "null" ] || { echo "ERROR: artifact $ARTIFACT_NAME not found" >&2; exit 1; }
+          gh run download "$RUN_ID" -R "${{ github.repository }}" -n "$ARTIFACT_NAME" -D build/artifact-dl
+          cp -f build/artifact-dl/dist/immortalwrt-imagebuilder-x86-64.tar.zst dist/
+          cp -f build/artifact-dl/build/ib/base.manifest build/ib/base.manifest
+          cp -a files/. build/files-stage/
+          chmod 0755 build/files-stage/etc/uci-defaults/99-mywrt-defaults
+          cat > build/files-stage/etc/mywrt-release <<EOF
+          MYWRT_VERSION="$MYWRT_VERSION"
+          UPSTREAM_REPO="immortalwrt/immortalwrt"
+          UPSTREAM_TAG="$UPSTREAM_TAG"
+          UPSTREAM_COMMIT="$UPSTREAM_COMMIT"
+          BUILD_DATE="$BUILD_DATE"
+          OTA_REPO="$OTA_REPO"
+          KERNEL_PARTSIZE_MB="$KERNEL_PARTSIZE_MB"
+          ROOTFS_PARTSIZE_MB="$ROOTFS_PARTSIZE_MB"
+          TARGET_PROFILE="generic"
+          IMAGE_NAME="$IMAGE_NAME"
+          EOF
+
       - name: Prepare ImageBuilder & files overlay (fast_refresh)
-        if: steps.meta.outputs.fast_refresh == 'true'
+        if: steps.meta.outputs.fast_refresh == 'true' && steps.meta.outputs.use_artifact == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           BASE_TAG: ${{ steps.meta.outputs.base_release_tag }}

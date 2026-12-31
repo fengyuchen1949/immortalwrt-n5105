@@ -38,7 +38,52 @@ mkdir -p "$IB_DIR/packages"
 if [ -n "${EXTRA_STAGE1_APKS_DIR:-}" ] && [ -d "${EXTRA_STAGE1_APKS_DIR}" ]; then
   find "$EXTRA_STAGE1_APKS_DIR" -type f -name '*.apk' -exec cp -f {} "$IB_DIR/packages/" \;
 fi
-cp -f "$APKS_DIR"/*.apk "$IB_DIR/packages/"
+
+# apk v3 local index expects each package file to be named '<name>-<version>.apk'.
+# Upstream GitHub Release assets often include arch/branch suffixes (e.g. '-x86_64.apk'
+# or '_openwrt-25.12_x86_64.apk'), which makes apk fail with:
+#   "package mentioned in index not found".
+# Normalize every kenzok8 APK to '<name>-<version>.apk' using apk's own metadata.
+IB_APK="$IB_DIR/staging_dir/host/bin/apk"
+python3 - "$APKS_DIR" "$IB_DIR/packages" "$IB_APK" <<'PY'
+import pathlib, re, shutil, subprocess, sys
+
+src_dir, dst_dir, apk_bin = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+
+def read_name_ver(apk_path: pathlib.Path):
+    # Try apk v3 `adbdump` first (prints YAML-like `name: ...` / `version: ...` inside metadata)
+    for cmd in (
+        [apk_bin, "adbdump", str(apk_path)],
+        [apk_bin, "query", "--allow-untrusted", "--from", "none", "--fields", "name,version", str(apk_path)],
+    ):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and r.stdout:
+                m_n = re.search(r"^\s*name:\s*['\"]?([^\s'\"]+)", r.stdout, re.MULTILINE)
+                m_v = re.search(r"^\s*version:\s*['\"]?([^\s'\"]+)", r.stdout, re.MULTILINE)
+                if m_n and m_v:
+                    return m_n.group(1), m_v.group(1)
+        except Exception:
+            pass
+    return None, None
+
+def fallback_canonical(filename: str) -> str:
+    stem = re.sub(r"(_openwrt-25\.12)?[-_]x86_64\.apk$", "", filename)
+    stem = re.sub(r"_([0-9])", r"-\1", stem, count=1)
+    return f"{stem}.apk"
+
+for src in sorted(src_dir.glob("*.apk")):
+    name, ver = read_name_ver(src)
+    if name and ver:
+        canon = f"{name}-{ver}.apk"
+        method = "apk-meta"
+    else:
+        canon = fallback_canonical(src.name)
+        method = "filename-norm"
+    dst = dst_dir / canon
+    shutil.copy2(src, dst)
+    print(f"    [{method}] {src.name} -> {canon}")
+PY
 rm -f "$IB_DIR/packages/packages.adb"
 
 # Force offline package resolution against the standalone local packages/ directory so
